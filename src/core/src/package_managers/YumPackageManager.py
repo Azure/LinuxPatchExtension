@@ -964,30 +964,31 @@ class YumPackageManager(PackageManager):
                 return code, out
 
             seen_errors.add(out)
-            issue_mitigated = self.check_known_issues_and_attempt_fix(out)
+            issue_mitigated = self.check_known_issues_and_attempt_fix(command, code, out)
             if issue_mitigated:
                 self.composite_logger.log_debug('Post mitigation, invoking package manager again using: ' + command)
                 code_after_fix_attempt, out_after_fix_attempt = self.env_layer.run_command_output(command, False, False)
                 return self.try_mitigate_issues_if_any(command, code_after_fix_attempt, out_after_fix_attempt, raise_on_exception, seen_errors, retry_count + 1, max_retries)
         return code, out
 
-    def check_known_issues_and_attempt_fix(self, output):
+    def check_known_issues_and_attempt_fix(self, command, code, output):
         """ Checks if issue falls into known issues and attempts to mitigate """
         self.composite_logger.log_debug("[YPM] Checking against known errors: [Out={0}]".format(output))
         for error in self.known_errors_and_fixes:
             if error in output:
                 self.composite_logger.log_debug("[YPM] Found a match within known errors list, attempting a fix...")
-                self.known_errors_and_fixes[error]()
+                self.known_errors_and_fixes[error](command, code, output)
                 return True
 
         self.composite_logger.log_error("[YPM] Customer Environment Error: Not a known error. Please investigate and address. [Out={0}]".format(output))
         return False
 
-    def fix_ssl_certificate_issue(self):
-        # type: () -> None
+    def fix_ssl_certificate_issue(self, command, code, out):
+        # type: (str, int, str) -> None
         """ Attempt to fix the SSL certificate issue by updating the client package """
         if not self.env_layer.is_distro_rhel():
-            error_msg = '[YPM] Customer environment error (expired SSL certs)'
+            error_msg = '[YPM] Customer environment error (expired SSL certs): [Command={0}][Code={1}]'.format(command, str(code))
+            self.composite_logger.log_error("{0}[Out={1}]".format(error_msg, out))
             self.status_handler.add_error_to_status(error_msg, Constants.PatchOperationErrorCodes.PACKAGE_MANAGER_FAILURE)
             raise Exception(error_msg, "[{0}]".format(Constants.ERROR_ADDED_TO_STATUS))
 
