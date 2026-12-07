@@ -49,6 +49,13 @@ class TestYumPackageManager(unittest.TestCase):
 
     def mock_linux8_distribution_to_return_redhat(self):
         return ['Red Hat Enterprise Linux Server', '8', 'Ootpa']
+
+    def mock_ubuntu_distribution(self):
+        return ['Ubuntu', '20.04', 'Focal Fossa']
+
+    def mock_record_run_command_output_for_ssl_fix(self, command, no_output=False, chk_err=True):
+        self.commands.append(command)
+        return self.original_run_command_output(command, no_output, chk_err)
     #endregion Mocks
 
     # region Utility Functions
@@ -547,6 +554,7 @@ class TestYumPackageManager(unittest.TestCase):
         self.assertEqual(len(package_versions), 0)
 
     def test_ssl_certificate_issue_type1_fix_success(self):
+        self.runtime.env_layer.platform.linux_distribution = self.mock_linux7_distribution_to_return_redhat
         self.runtime.set_legacy_test_type('SSLCertificateIssueType1HappyPathAfterFix')
 
         package_manager = self.container.get('package_manager')
@@ -564,6 +572,7 @@ class TestYumPackageManager(unittest.TestCase):
         self.assertRaises(Exception, package_manager.invoke_package_manager, package_manager.yum_check)
 
     def test_ssl_certificate_issue_type2_fix_success(self):
+        self.runtime.env_layer.platform.linux_distribution = self.mock_linux7_distribution_to_return_redhat
         self.runtime.set_legacy_test_type('SSLCertificateIssueType2HappyPathAfterFix')
 
         package_manager = self.container.get('package_manager')
@@ -581,6 +590,7 @@ class TestYumPackageManager(unittest.TestCase):
         self.assertRaises(Exception, package_manager.invoke_package_manager, package_manager.yum_check)
 
     def test_ssl_certificate_issue_type3_fix_success(self):
+        self.runtime.env_layer.platform.linux_distribution = self.mock_linux7_distribution_to_return_redhat
         self.runtime.set_legacy_test_type('SSLCertificateIssueType3HappyPathAfterFix')
 
         package_manager = self.container.get('package_manager')
@@ -596,6 +606,72 @@ class TestYumPackageManager(unittest.TestCase):
         self.assertTrue(package_manager)
 
         self.assertRaises(Exception, package_manager.invoke_package_manager, package_manager.yum_check)
+
+    def test_apply_fix_ssl_cert_issue_rhel_image_success(self):
+        ssl_cert_expired_error = 'https://rhui-1.microsoft.com/pulp/repos//content/dist/rhel/rhui/server/7/7Server/x86_64/dotnet/1/os/repodata/repomd.xml: [Errno 14] curl#58 - "SSL peer rejected your certificate as expired."'
+        self.runtime.env_layer.platform.linux_distribution = self.mock_linux7_distribution_to_return_redhat
+        self.runtime.set_legacy_test_type('SSLCertificateIssueType1HappyPathAfterFix')
+        captured_output, original_stdout = self.__capture_std_io()
+        try:
+            package_manager = self.container.get('package_manager')
+            package_manager.fix_ssl_certificate_issue(package_manager.yum_check, 1, ssl_cert_expired_error)
+        finally:
+            sys.stdout = original_stdout
+
+        self.__assert_std_io(captured_output, expected_output="[YPM][Customer-environment-error] Updating client package")
+        self.__assert_std_io(captured_output, expected_output="Client package update complete")
+
+    def test_apply_fix_ssl_cert_issue_rhel_image_404_refreshes_cache_and_retries(self):
+        ssl_cert_expired_error = 'https://rhui-1.microsoft.com/pulp/repos//content/dist/rhel/rhui/server/7/7Server/x86_64/dotnet/1/os/repodata/repomd.xml: [Errno 14] curl#58 - "SSL peer rejected your certificate as expired."'
+        self.runtime.env_layer.platform.linux_distribution = self.mock_linux7_distribution_to_return_redhat
+        self.runtime.set_legacy_test_type('SSLCertificateIssueType1Http404HappyPathAfterCacheRefresh')
+        self.commands = []
+        self.original_run_command_output = self.runtime.env_layer.run_command_output
+        self.runtime.env_layer.run_command_output = self.mock_record_run_command_output_for_ssl_fix
+
+        captured_output, original_stdout = self.__capture_std_io()
+        try:
+            package_manager = self.container.get('package_manager')
+            package_manager.fix_ssl_certificate_issue(package_manager.yum_check, 1, ssl_cert_expired_error)
+        finally:
+            sys.stdout = original_stdout
+            self.runtime.env_layer.run_command_output = self.original_run_command_output
+
+        self.__assert_std_io(captured_output, expected_output="404 encountered while updating client package")
+        self.__assert_std_io(captured_output, expected_output="Client package update complete")
+        self.assertEqual(self.commands, [
+            package_manager.yum_update_client_package,
+            package_manager.yum_clean_all,
+            package_manager.yum_makecache,
+            package_manager.yum_update_client_package
+        ])
+
+    def test_apply_fix_ssl_cert_issue_rhel_image_failed(self):
+        ssl_cert_expired_error = 'https://rhui-1.microsoft.com/pulp/repos//content/dist/rhel/rhui/server/7/7Server/x86_64/dotnet/1/os/repodata/repomd.xml: [Errno 14] curl#58 - "SSL peer rejected your certificate as expired."'
+        self.runtime.env_layer.platform.linux_distribution = self.mock_linux7_distribution_to_return_redhat
+        self.runtime.set_legacy_test_type('SSLCertificateIssueType1SadPathAfterFix')
+        package_manager = self.container.get('package_manager')
+        with self.assertRaises(Exception) as context:
+            package_manager.fix_ssl_certificate_issue(package_manager.yum_check, 1, ssl_cert_expired_error)
+
+        self.assertIn('Customer environment error (expired SSL certs)', str(context.exception))
+        self.assertIn("sudo yum update -y --disablerepo='*' --enablerepo='*microsoft-azure*'", str(context.exception))
+
+    def test_apply_fix_ssl_cert_issue_non_rhel_image_failed(self):
+        ssl_cert_expired_error = 'https://rhui-1.microsoft.com/pulp/repos//content/dist/rhel/rhui/server/7/7Server/x86_64/dotnet/1/os/repodata/repomd.xml: [Errno 14] curl#58 - "SSL peer rejected your certificate as expired."'
+        self.runtime.set_legacy_test_type('SSLCertificateIssueType1HappyPathAfterFix')
+        original_linux_distribution = self.runtime.env_layer.platform.linux_distribution
+        self.runtime.env_layer.platform.linux_distribution = self.mock_ubuntu_distribution
+        try:
+            package_manager = self.container.get('package_manager')
+            with self.assertRaises(Exception) as context:
+                package_manager.fix_ssl_certificate_issue(package_manager.yum_check, 1, ssl_cert_expired_error)
+        finally:
+            self.runtime.env_layer.platform.linux_distribution = original_linux_distribution
+
+        self.assertIn('Customer environment error (expired SSL certs)', str(context.exception))
+        self.assertIn("[Command=sudo yum -q check-update][Code=1]", str(context.exception))
+        self.assertNotIn('yum update', str(context.exception))
 
     def test_auto_issue_mitigation_should_raise_exception_if_error_repeats(self):
         self.runtime.set_legacy_test_type('IssueMitigationRetryExitAfterMultipleAttempts')
@@ -615,6 +691,7 @@ class TestYumPackageManager(unittest.TestCase):
             package_manager.try_mitigate_issues_if_any('testcmd', 0, 'Test out', retry_count = Constants.MAX_RETRY_ATTEMPTS_FOR_ERROR_MITIGATION + 1)
 
     def test_auto_issue_mitigation_when_error_repeats_raise_exception_disabled(self):
+        self.runtime.env_layer.platform.linux_distribution = self.mock_linux7_distribution_to_return_redhat
         expected_out = "Error: Failed to download metadata for repo 'rhui-rhel-8-for-x86_64-baseos-rhui-rpms': Cannot download repomd.xml: Cannot download repodata/repomd.xml: All mirrors were tried"
         self.runtime.set_legacy_test_type('IssueMitigationRetryExitAfterMultipleAttempts')
 
@@ -651,6 +728,7 @@ class TestYumPackageManager(unittest.TestCase):
         self.assertEqual(code, 0)
 
     def test_auto_issue_mitigation_detects_real_error_alongside_perl_errno(self):
+        self.runtime.env_layer.platform.linux_distribution = self.mock_linux7_distribution_to_return_redhat
         # A benign "perl-Errno" package line must not mask a genuine error in the same output
         download_metadata_error = "Error: Failed to download metadata for repo 'rhui-rhel-8-for-x86_64-baseos-rhui-rpms': Cannot download repomd.xml: Cannot download repodata/repomd.xml: All mirrors were tried"
         out_with_perl_errno = "Installing: perl-Errno-1.28-422.el8.x86_64. " + download_metadata_error

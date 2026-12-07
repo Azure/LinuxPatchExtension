@@ -451,7 +451,7 @@ class PackageManager(object):
         """ Attempt to fix the errors occurred while executing a command. Repeat check until no issues found """
         pass
 
-    def check_known_issues_and_attempt_fix(self, output):
+    def check_known_issues_and_attempt_fix(self, command, code, output):
         """ Checks if issue falls into known issues and attempts to mitigate """
         return True
     # endregion
