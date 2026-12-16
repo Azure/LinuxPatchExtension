@@ -122,7 +122,7 @@ class PatchInstaller(object):
         overall_patch_installation_successful = bool(update_run_successful and not maintenance_window_exceeded)
         # NOTE: Not updating installation substatus at this point because we need to wait for the implicit/second assessment to complete first, as per CRP's instructions
 
-        return overall_patch_installation_successful
+        return overall_patch_installation_successful, maintenance_window_exceeded
 
     def write_installer_perf_logs(self, patch_operation_successful, installed_patch_count, retry_count, maintenance_window, maintenance_window_exceeded, task_status, error_msg):
         perc_maintenance_window_used = -1
@@ -409,15 +409,12 @@ class PatchInstaller(object):
         return installed_update_count, patch_installation_successful, maintenance_window_exceeded
 
     def log_final_metrics(self, maintenance_window, patch_installation_successful, maintenance_window_exceeded, installed_update_count):
-        """
-        logs the final metrics.
-        
+        """ Logs the final metrics.
         Parameters:
         maintenance_window (MaintenanceWindow): Maintenance window for the job.
         patch_installation_successful (bool): Whether patch installation succeeded.
         maintenance_window_exceeded (bool): Whether maintenance window exceeded.
-        installed_update_count (int): Number of updates installed.
-        """
+        installed_update_count (int): Number of updates installed. """
         progress_status = self.progress_template.format(str(datetime.timedelta(minutes=maintenance_window.get_remaining_time_in_minutes())), str(self.attempted_parent_package_install_count), str(self.successful_parent_package_install_count), str(self.failed_parent_package_install_count), str(installed_update_count - self.successful_parent_package_install_count),
                                                         "Completed processing packages!")
         self.composite_logger.log(progress_status)
@@ -432,7 +429,6 @@ class PatchInstaller(object):
     def include_dependencies(self, package_manager, packages_in_batch, package_versions_in_batch, all_packages, all_package_versions, packages, package_versions, package_and_dependencies, package_and_dependency_versions):
         """
         Add dependent packages in the list of packages to install i.e. package_and_dependencies.
-        
         Parameters:
         package_manager (PackageManager): Package manager used.
         packages_in_batch (List of strings): List of packages to be installed in the current batch.
@@ -522,9 +518,7 @@ class PatchInstaller(object):
     def install_packages_in_batches(self, all_packages, all_package_versions, packages, package_versions, maintenance_window, package_manager, max_batch_size_for_packages, simulate=False):
         """
         Install packages in batches.
-        
         Parameters:
-        
         all_packages (List of strings): List of all available packages to install.
         all_package_versions (List of strings): Versions of the packages in the list all_packages.
         packages (List of strings): List of all packages selected by user to install.
@@ -533,7 +527,6 @@ class PatchInstaller(object):
         package_manager (PackageManager): Package manager used.
         max_batch_size_for_packages (Integer): Maximum batch size.
         simulate (bool): Whether this function is called from a test run.
-        
         Returns:
         installed_update_count (int): Number of packages installed through installing packages in batches.
         patch_installation_successful (bool): Whether package installation succeeded for all attempted packages.
@@ -542,7 +535,6 @@ class PatchInstaller(object):
         not_attempted_and_failed_packages (List of strings): List of packages which are (a) Not attempted due to not enough time in maintenance window to install in batch. 
                                                              (b) Failed to install in batch patching.
         not_attempted_and_failed_package_versions (List of strings): Versions of packages in the list not_attempted_and_failed_packages.
-        
         """
         number_of_batches = int(math.ceil(len(packages) / float(max_batch_size_for_packages)))
         self.composite_logger.log("\nDividing package install in batches. \nNumber of packages to be installed: " + str(len(packages)) + "\nBatch Size: " + str(max_batch_size_for_packages) + "\nNumber of batches: " + str(number_of_batches))
@@ -678,22 +670,25 @@ class PatchInstaller(object):
         not_attempted_and_failed_package_versions = remaining_package_versions + failed_package_versions
         return installed_update_count, patch_installation_successful, maintenance_window_batch_cutoff_reached, not_attempted_and_failed_packages, not_attempted_and_failed_package_versions
 
-    def mark_installation_completed(self):
-        """ Marks Installation operation as completed by updating the status of PatchInstallationSummary as success and patch metadata to be sent to healthstore.
-        This is set outside of start_installation function to a restriction in CRP, where installation substatus should be marked as completed only after the implicit (2nd) assessment operation """
+    def mark_installation_completed(self, packages_recovered=False):
+        """ Finalize the installation summary and HealthStore metadata after the implicit assessment succeeds. """
         self.status_handler.set_current_operation(Constants.INSTALLATION)  # Required for status handler to log errors, that occur during marking installation completed, in installation substatus
 
-        # RebootNever is selected and pending, set status warning else success
+        # ESM packages without an attachment already have an error detail in the status.
+        status = Constants.STATUS_WARNING if self.esm_packages_found_without_attach else Constants.STATUS_SUCCESS
+
+        if packages_recovered:
+            message = "All requested package(s) are installed. Any patch errors marked are from previous attempts."
+            self.composite_logger.log(message)
+            self.status_handler.add_error_to_status(message=message, error_code=Constants.PatchOperationErrorCodes.PACKAGES_RETRY_SUCCEEDED)
+            status = Constants.STATUS_WARNING
+
         if self.reboot_manager.get_reboot_setting_sanitized() == Constants.REBOOT_NEVER and self.reboot_manager.is_reboot_pending():
             # Set error details inline with windows extension when setting warning status. This message will be shown in portal.
             self.status_handler.add_error_to_status("Machine is Required to reboot. However, the customer-specified reboot setting doesn't allow reboots.", Constants.PatchOperationErrorCodes.DEFAULT_ERROR)
-            self.status_handler.set_installation_substatus_json(status=Constants.STATUS_WARNING)
-        else:
-            self.status_handler.set_installation_substatus_json(status=Constants.STATUS_SUCCESS)
+            status = Constants.STATUS_WARNING
 
-        # If esm packages are found, set the status as warning. This will show up in portal along with the error message we already set.
-        if self.esm_packages_found_without_attach:
-            self.status_handler.set_installation_substatus_json(status=Constants.STATUS_WARNING)
+        self.status_handler.set_installation_substatus_json(status=status)
 
         # Update patch metadata in status for auto patching request, to be reported to healthStore
         self.composite_logger.log_debug("[PI] Reviewing final healthstore record write. [HealthStoreId={0}][MaintenanceRunId={1}]".format(str(self.execution_config.health_store_id), str(self.execution_config.maintenance_run_id)))
@@ -970,4 +965,11 @@ class PatchInstaller(object):
 
         return True
 
-
+    # region - Failed packages retry succeeded
+    def should_patch_installation_status_be_set_to_warning(self, patch_installation_successful, maintenance_window_exceeded):
+        """ Check if patch installation status can be set to warning from failed. """
+        # type (bool, bool) -> bool
+        return (not patch_installation_successful and not maintenance_window_exceeded and
+                self.status_handler.are_all_requested_packages_installed() and
+                self.status_handler.has_requested_package_recovered())
+    # endregion

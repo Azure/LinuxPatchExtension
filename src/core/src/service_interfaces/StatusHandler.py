@@ -48,6 +48,8 @@ class StatusHandler(object):
         self.__installation_packages = []
         self.__installation_errors = []
         self.__installation_total_error_count = 0  # All errors during install, includes errors not in error objects due to size limit
+        self.__failed_installation_package_ids = set()
+        self.__recovered_installation_package_ids = set()
         self.__maintenance_window_exceeded = False
         self.__installation_reboot_status = Constants.RebootStatus.NOT_NEEDED
         self.__installation_packages_map = collections.OrderedDict()
@@ -186,6 +188,11 @@ class StatusHandler(object):
         for package_name, package_version in zip(package_names, package_versions):
             patch_already_saved = False
             patch_id = self.__get_patch_id(package_name, package_version)
+            if status == Constants.FAILED:
+                self.__failed_installation_package_ids.add(patch_id)
+            elif status == Constants.INSTALLED and patch_id in self.__failed_installation_package_ids:
+                self.__recovered_installation_package_ids.add(patch_id)
+
             # Match patch_id in map and update existing patch's classification i.e from None -> security and update pending status
             if len(self.__installation_packages_map) > 0 and patch_id in self.__installation_packages_map:
                 if classification is not None:
@@ -260,6 +267,28 @@ class StatusHandler(object):
         except Exception as error:
             self.composite_logger.log_error("Unable to determine platform information: {0}".format(repr(error)))
             return "unknownDist_unknownVer"
+
+    def are_all_requested_packages_installed(self):
+        # type (none) -> bool
+        """ Check if all requested package(s) are installed. """
+        requested_packages = self.__get_requested_installation_packages()
+        return bool(requested_packages) and all(
+            package['patchInstallationState'] == Constants.INSTALLED
+            for package in requested_packages)
+
+    def has_requested_package_recovered(self):
+        # type (none) -> bool
+        """ Check whether a requested package failed and was subsequently installed. """
+        return any(
+            package['patchInstallationState'] == Constants.INSTALLED and
+            package['patchId'] in self.__recovered_installation_package_ids
+            for package in self.__get_requested_installation_packages())
+
+    def __get_requested_installation_packages(self):
+        return [
+            package for package in self.__installation_packages
+            if package['patchInstallationState'] not in (Constants.EXCLUDED, Constants.NOT_SELECTED)
+        ]
     # endregion
 
     # region - Installation Reboot Status

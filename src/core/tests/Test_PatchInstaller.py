@@ -339,7 +339,8 @@ class TestPatchInstaller(unittest.TestCase):
         runtime.package_manager.current_source_list = os.path.join(argument_composer.temp_folder, "temp2.list")
         # Path change
         runtime.set_legacy_test_type('HappyPath')
-        self.assertTrue(runtime.patch_installer.start_installation())
+        patch_installation_successful, maintenance_window_exceeded = runtime.patch_installer.start_installation()
+        self.assertTrue(patch_installation_successful)
         self.assertEqual(runtime.execution_config.max_patch_publish_date, "20240401T000000Z")
         self.assertEqual(runtime.package_manager.max_patch_publish_date,"20240401T000000Z")  # supported and conditions met
         runtime.stop()
@@ -347,7 +348,8 @@ class TestPatchInstaller(unittest.TestCase):
         argument_composer.maximum_duration = "PT30M"
         runtime = RuntimeCompositor(argument_composer.get_composed_arguments(), True, Constants.APT)
         runtime.set_legacy_test_type('HappyPath')
-        self.assertFalse(runtime.patch_installer.start_installation())                 # failure is in unrelated patch installation batch processing
+        patch_installation_successful, maintenance_window_exceeded = runtime.patch_installer.start_installation()
+        self.assertFalse(patch_installation_successful)                 # failure is in unrelated patch installation batch processing
         self.assertEqual(runtime.execution_config.max_patch_publish_date, "20240401T000000Z")
         self.assertEqual(runtime.package_manager.max_patch_publish_date, "")    # reason: not enough time to use
 
@@ -359,21 +361,24 @@ class TestPatchInstaller(unittest.TestCase):
         runtime = RuntimeCompositor(argument_composer.get_composed_arguments(), True, Constants.APT)
         runtime.set_legacy_test_type('HappyPath')
         runtime.package_manager.install_security_updates_azgps_coordinated = lambda: (1, "Failed")
-        self.assertFalse(runtime.patch_installer.start_installation())
+        patch_installation_successful, maintenance_window_exceeded = runtime.patch_installer.start_installation()
+        self.assertFalse(patch_installation_successful)
         self.assertEqual(runtime.execution_config.max_patch_publish_date, "20240401T000000Z")
         self.assertEqual(runtime.package_manager.max_patch_publish_date, "")    # reason: the strict SDP is forced to fail with the lambda above
         runtime.stop()
 
         runtime = RuntimeCompositor(argument_composer.get_composed_arguments(), True, Constants.YUM)
         runtime.set_legacy_test_type('HappyPath')
-        self.assertTrue(runtime.patch_installer.start_installation())
+        patch_installation_successful, maintenance_window_exceeded = runtime.patch_installer.start_installation()
+        self.assertTrue(patch_installation_successful)
         self.assertEqual(runtime.execution_config.max_patch_publish_date, "20240401T000000Z")
         self.assertEqual(runtime.package_manager.max_patch_publish_date, "")    # unsupported in Yum
         runtime.stop()
 
         runtime = RuntimeCompositor(argument_composer.get_composed_arguments(), True, Constants.ZYPPER)
         runtime.set_legacy_test_type('HappyPath')
-        self.assertFalse(runtime.patch_installer.start_installation())                 # failure is in unrelated patch installation batch processing
+        patch_installation_successful, maintenance_window_exceeded = runtime.patch_installer.start_installation()
+        self.assertFalse(patch_installation_successful)                 # failure is in unrelated patch installation batch processing
         self.assertEqual(runtime.execution_config.max_patch_publish_date, "20240401T000000Z")
         self.assertEqual(runtime.package_manager.max_patch_publish_date, "")    # unsupported in Zypper
         runtime.stop()
@@ -389,7 +394,8 @@ class TestPatchInstaller(unittest.TestCase):
         runtime.composite_logger.log_warning = self.mock_log_warning_to_capture
         runtime.package_manager.install_security_updates_azgps_coordinated = lambda: (0, "0 upgraded, 0 newly installed")     # success exit code, nothing installed
 
-        self.assertTrue(runtime.patch_installer.start_installation())
+        patch_installation_successful, _ = runtime.patch_installer.start_installation()
+        self.assertTrue(patch_installation_successful)
         self.assertEqual(runtime.package_manager.max_patch_publish_date, "20240401T000000Z")     # strict SDP path retained (no fall-back)
         zero_install_warnings = [warning for warning in self.captured_warnings if "Security updates were found but none were installed" in warning]
         self.assertEqual(len(zero_install_warnings), 1)
@@ -482,6 +488,17 @@ class TestPatchInstaller(unittest.TestCase):
         self.assertEqual(patches[0]["version"], "1:1.2.11.dfsg-2ubuntu9.2")
         self.assertEqual(patches[0]["patchInstallationState"], Constants.INSTALLED)
         runtime.stop()
+
+    def test_failed_installation_cannot_report_retry_warning_without_recovery(self):
+        argument_composer = ArgumentComposer()
+        runtime = RuntimeCompositor(argument_composer.get_composed_arguments(), True, Constants.ZYPPER)
+        try:
+            runtime.status_handler.set_package_install_status('requested-patch', '2', Constants.PENDING)
+            runtime.status_handler.set_package_install_status('requested-patch', '2', Constants.INSTALLED)
+            self.assertTrue(runtime.status_handler.are_all_requested_packages_installed())
+            self.assertFalse(runtime.patch_installer.should_patch_installation_status_be_set_to_warning(False, False))
+        finally:
+            runtime.stop()
 
     def test_mark_status_completed_esm_required(self):
         obj = MockUpdatesResult()
