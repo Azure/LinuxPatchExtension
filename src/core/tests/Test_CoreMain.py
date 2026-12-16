@@ -42,6 +42,7 @@ class TestCoreMain(unittest.TestCase):
         # self.runtime.stop()
         pass
 
+    # region Mocks
     def mock_linux_distribution_to_return_centos(self):
         return ['CentOS Linux', '7.9.2009', 'Core']
 
@@ -65,6 +66,132 @@ class TestCoreMain(unittest.TestCase):
 
     def mock_distro_os_release_attr_return_azure_linux_3(self, attribute):
         return '3.0.0'
+
+    def mock_get_all_updates_for_retry(self, cached=False):
+        return self.__get_available_retry_updates(['requested-patch', 'excluded-patch', 'other-patch'])
+
+    def mock_get_security_updates_for_retry(self):
+        return self.__get_available_retry_updates(['requested-patch', 'excluded-patch'])
+
+    def mock_get_dependent_list_for_retry(self, packages):
+        return []
+
+    def mock_install_update_and_dependencies_for_retry(self, packages, versions, simulate=False):
+        self.retry_attempts.extend(zip(packages, versions))
+        if self.retry_failures_before_success is None or len(self.retry_attempts) <= self.retry_failures_before_success:
+            return 1, 'Package update failed', 'mock zypper update'
+        self.retry_installed_packages.update(zip(packages, versions))
+        return 0, 'Package update succeeded', 'mock zypper update'
+
+    def mock_is_package_version_installed_for_retry(self, name, version):
+        return (name, version) in self.retry_installed_packages
+
+    def mock_is_reboot_pending_for_retry(self):
+        return self.retry_reboot_pending and bool(self.retry_installed_packages)
+
+    def mock_has_maintenance_window_exceeded_for_retry(self):
+        return self.retry_maintenance_window_exceeded
+
+    def mock_record_package_status_for_retry(self, names, versions, status, classification=None):
+        self.retry_original_set_package_status(names, versions, status, classification)
+        names, versions = self.retry_status_handler.validate_packages_being_installed(names, versions)
+        if ('requested-patch', '2') in zip(names, versions):
+            self.retry_package_states.append(status)
+
+    def mock_start_assessment_for_retry(self):
+        self.retry_assessment_call_count += 1
+        if self.retry_assessment_call_count == 2 and self.retry_second_assessment_failure:
+            self.retry_status_handler.set_current_operation(Constants.ASSESSMENT)
+            if self.retry_second_assessment_failure == 'raise':
+                raise RuntimeError('Second patch assessment failed')
+            return False
+        return self.retry_original_start_assessment()
+    # endregion
+
+    # region Assertions
+    def __check_telemetry_events(self, runtime):
+        all_events = os.listdir(runtime.telemetry_writer.events_folder_path)
+        self.assertTrue(len(all_events) > 0)
+        latest_event_file = [pos_json for pos_json in os.listdir(runtime.telemetry_writer.events_folder_path) if re.search('^[0-9]+.json$', pos_json)][-1]
+        with open(os.path.join(runtime.telemetry_writer.events_folder_path, latest_event_file), 'r+') as f:
+            events = json.load(f)
+            self.assertTrue(events is not None)
+            self.assertTrue('Core' in events[0]['TaskName'])
+            f.close()
+
+    def __assert_retry_substatuses(self, substatuses):
+        self.assertEqual(len(substatuses), 3)
+        self.assertEqual(substatuses[0]['name'], Constants.PATCH_ASSESSMENT_SUMMARY)
+        self.assertEqual(substatuses[1]['name'], Constants.PATCH_INSTALLATION_SUMMARY)
+
+    def __assert_retry_warning(self, status, summary):
+        self.assertEqual(status, Constants.STATUS_WARNING.lower())
+        self.assertIn(Constants.PatchOperationErrorCodes.PACKAGES_RETRY_SUCCEEDED, self.__installation_error_codes(summary))
+        self.assertEqual(summary['installedPatchCount'], 1)
+        self.assertEqual(summary['failedPatchCount'], 0)
+        self.assertEqual(summary['pendingPatchCount'], 0)
+        self.assertTrue(any("package(s) are installed" in detail['message'] for detail in summary['errors']['details']))
+
+    @staticmethod
+    def __installation_error_codes(summary):
+        return [detail['code'] for detail in summary['errors']['details']]
+    # endregion
+
+    # region Utility functions (package retry tests)
+    def __get_available_retry_updates(self, packages):
+        updates = [name for name in packages if not self.mock_is_package_version_installed_for_retry(name, '2')]
+        return updates, ['2'] * len(updates)
+
+    def __run_package_retry_test(self, failures_before_success=1,
+                                 exclude_all_requested=False, second_assessment_failure=None,
+                                 maintenance_window_exceeded=False, reboot_pending=False):
+        argument_composer = ArgumentComposer()
+        argument_composer.operation = Constants.INSTALLATION
+        argument_composer.classifications_to_include = [Constants.PackageClassification.SECURITY]
+        argument_composer.patches_to_exclude = ['excluded-patch']
+        if exclude_all_requested:
+            argument_composer.patches_to_exclude.append('requested-patch')
+        args = argument_composer.get_composed_arguments()
+        runtime = RuntimeCompositor(args, True, Constants.ZYPPER)
+
+        try:
+            self.retry_failures_before_success = failures_before_success
+            self.retry_second_assessment_failure = second_assessment_failure
+            self.retry_maintenance_window_exceeded = maintenance_window_exceeded
+            self.retry_reboot_pending = reboot_pending
+            self.retry_attempts = []
+            self.retry_package_states = []
+            self.retry_assessment_call_count = 0
+            self.retry_installed_packages = set()
+            self.retry_status_handler = runtime.status_handler
+            self.retry_original_set_package_status = runtime.status_handler.set_package_install_status
+            self.retry_original_start_assessment = runtime.patch_assessor.start_assessment
+
+            # Simulate package-manager results while the real installer sets and reconciles package states.
+            runtime.package_manager.get_all_updates = self.mock_get_all_updates_for_retry
+            runtime.package_manager.get_security_updates = self.mock_get_security_updates_for_retry
+            runtime.package_manager.get_dependent_list = self.mock_get_dependent_list_for_retry
+            runtime.package_manager.install_update_and_dependencies = self.mock_install_update_and_dependencies_for_retry
+            runtime.package_manager.is_package_version_installed = self.mock_is_package_version_installed_for_retry
+            runtime.package_manager.is_reboot_pending = self.mock_is_reboot_pending_for_retry
+            runtime.reboot_manager.has_maintenance_window_exceeded_at_reboot_manager = self.mock_has_maintenance_window_exceeded_for_retry
+            runtime.status_handler.set_package_install_status = self.mock_record_package_status_for_retry
+            runtime.patch_assessor.start_assessment = self.mock_start_assessment_for_retry
+            CoreMain(args)
+            self.__check_telemetry_events(runtime)
+            self.assertEqual(self.retry_assessment_call_count, 2)
+
+            with runtime.env_layer.file_system.open(runtime.execution_config.status_file_path, 'r') as file_handle:
+                substatuses = json.load(file_handle)[0]['status']['substatus']
+            self.__assert_retry_substatuses(substatuses)
+            assessment, installation = substatuses[:2]
+            summary = json.loads(installation['formattedMessage']['message'])
+            return assessment['status'].lower(), installation['status'].lower(), summary, self.retry_attempts, self.retry_package_states
+        finally:
+            runtime.status_handler.set_package_install_status = self.retry_original_set_package_status
+            runtime.patch_assessor.start_assessment = self.retry_original_start_assessment
+            runtime.stop()
+    # endregion
 
     def test_operation_fail_for_non_autopatching_request(self):
         # Test for non auto patching request
@@ -1428,15 +1555,83 @@ class TestCoreMain(unittest.TestCase):
 
         LegacyEnvLayerExtensions.LegacyPlatform.linux_distribution = backup_envlayer_platform_linux_distribution
 
-    def __check_telemetry_events(self, runtime):
-        all_events = os.listdir(runtime.telemetry_writer.events_folder_path)
-        self.assertTrue(len(all_events) > 0)
-        latest_event_file = [pos_json for pos_json in os.listdir(runtime.telemetry_writer.events_folder_path) if re.search('^[0-9]+.json$', pos_json)][-1]
-        with open(os.path.join(runtime.telemetry_writer.events_folder_path, latest_event_file), 'r+') as f:
-            events = json.load(f)
-            self.assertTrue(events is not None)
-            self.assertTrue('Core' in events[0]['TaskName'])
-            f.close()
+    # region Package retry tests
+    def test_warning_status_when_packages_initially_fail_but_succeed_on_retry(self):
+        """A failed batch followed by a verified retry warns even when other patches are outside the request."""
+        assessment_status, status, summary, attempts, states = self.__run_package_retry_test()
+        # Verify the same requested package version failed and then installed.
+        self.assertEqual(attempts, [('requested-patch', '2'), ('requested-patch', '2')])
+        self.assertEqual(states, [Constants.PENDING, Constants.FAILED, Constants.INSTALLED])
+        self.assertEqual(assessment_status, Constants.STATUS_SUCCESS.lower())
+        self.__assert_retry_warning(status, summary)
+        self.assertEqual({patch['name']: patch['patchInstallationState'] for patch in summary['patches']}, {
+            'requested-patch': Constants.INSTALLED,
+            'excluded-patch': Constants.EXCLUDED,
+            'other-patch': Constants.NOT_SELECTED,
+        })
+
+    def test_patch_installation_reports_success_without_retry(self):
+        """A first-attempt success does not emit a retry warning."""
+        assessment_status, status, summary, attempts, states = self.__run_package_retry_test(failures_before_success=0)
+        self.assertEqual(attempts, [('requested-patch', '2')])
+        self.assertEqual(states, [Constants.PENDING, Constants.INSTALLED])
+        self.assertEqual(assessment_status, Constants.STATUS_SUCCESS.lower())
+        self.assertEqual(status, Constants.STATUS_SUCCESS.lower())
+        self.assertNotIn(Constants.PatchOperationErrorCodes.PACKAGES_RETRY_SUCCEEDED, self.__installation_error_codes(summary))
+
+    def test_empty_patch_request_does_not_report_retry_warning(self):
+        """Excluding all requested patches leaves nothing to install or recover."""
+        assessment_status, status, summary, attempts, states = self.__run_package_retry_test(exclude_all_requested=True)
+        self.assertEqual(attempts, [])
+        self.assertEqual(states, [Constants.EXCLUDED])
+        self.assertEqual(assessment_status, Constants.STATUS_SUCCESS.lower())
+        self.assertEqual(status, Constants.STATUS_SUCCESS.lower())
+        self.assertEqual(summary['installedPatchCount'], 0)
+        self.assertNotIn(Constants.PatchOperationErrorCodes.PACKAGES_RETRY_SUCCEEDED, self.__installation_error_codes(summary))
+
+    def test_patch_installation_remains_error_when_retry_fails(self):
+        """A requested patch that fails both attempts keeps installation in Error."""
+        assessment_status, status, summary, attempts, states = self.__run_package_retry_test(failures_before_success=None)
+        self.assertEqual(attempts, [('requested-patch', '2'), ('requested-patch', '2')])
+        self.assertEqual(states, [Constants.PENDING, Constants.FAILED, Constants.FAILED])
+        self.assertEqual(assessment_status, Constants.STATUS_SUCCESS.lower())
+        self.assertEqual(status, Constants.STATUS_ERROR.lower())
+        self.assertEqual(summary['failedPatchCount'], 1)
+        self.assertNotIn(Constants.PatchOperationErrorCodes.PACKAGES_RETRY_SUCCEEDED, self.__installation_error_codes(summary))
+
+    def test_patch_installation_remains_error_when_second_assessment_returns_false(self):
+        """A false result from the implicit assessment is an error even after package recovery."""
+        assessment_status, status, summary, _, states = self.__run_package_retry_test(second_assessment_failure='false')
+        self.assertEqual(states, [Constants.PENDING, Constants.FAILED, Constants.INSTALLED])
+        self.assertEqual(assessment_status, Constants.STATUS_ERROR.lower())
+        self.assertEqual(status, Constants.STATUS_ERROR.lower())
+        self.assertNotIn(Constants.PatchOperationErrorCodes.PACKAGES_RETRY_SUCCEEDED, self.__installation_error_codes(summary))
+
+    def test_patch_installation_remains_error_when_second_assessment_raises(self):
+        """An exception from the implicit assessment is not hidden by a successful package retry."""
+        assessment_status, status, summary, _, states = self.__run_package_retry_test(second_assessment_failure='raise')
+        self.assertEqual(states, [Constants.PENDING, Constants.FAILED, Constants.INSTALLED])
+        self.assertEqual(assessment_status, Constants.STATUS_ERROR.lower())
+        self.assertEqual(status, Constants.STATUS_ERROR.lower())
+        self.assertNotIn(Constants.PatchOperationErrorCodes.PACKAGES_RETRY_SUCCEEDED, self.__installation_error_codes(summary))
+
+    def test_patch_installation_remains_error_when_maintenance_window_expires(self):
+        """Recovery and a successful assessment do not override the maintenance-window failure."""
+        assessment_status, status, summary, _, states = self.__run_package_retry_test(maintenance_window_exceeded=True)
+        self.assertEqual(states, [Constants.PENDING, Constants.FAILED, Constants.INSTALLED])
+        self.assertEqual(assessment_status, Constants.STATUS_SUCCESS.lower())
+        self.assertEqual(status, Constants.STATUS_ERROR.lower())
+        self.assertNotIn(Constants.PatchOperationErrorCodes.PACKAGES_RETRY_SUCCEEDED, self.__installation_error_codes(summary))
+
+    def test_retry_warning_preserves_pending_reboot_warning(self):
+        """A successful retry retains the pending-reboot detail when reboots are disabled."""
+        assessment_status, status, summary, _, _ = self.__run_package_retry_test(reboot_pending=True)
+        self.assertEqual(assessment_status, Constants.STATUS_SUCCESS.lower())
+        self.__assert_retry_warning(status, summary)
+        self.assertEqual(summary['rebootStatus'], Constants.RebootStatus.REQUIRED)
+        self.assertTrue(any("customer-specified reboot setting doesn't allow reboots" in detail['message']
+                            for detail in summary['errors']['details']))
+    # endregion
 
 
 if __name__ == '__main__':

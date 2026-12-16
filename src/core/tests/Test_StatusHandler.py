@@ -105,6 +105,31 @@ class TestStatusHandler(unittest.TestCase):
         self.assertEqual(json.loads(substatus_file_data["formattedMessage"]["message"])["patches"][0]["name"], "samba-common-bin")
         self.assertEqual(json.loads(substatus_file_data["formattedMessage"]["message"])["patches"][0]["patchInstallationState"], Constants.INSTALLED)
 
+    def test_all_requested_packages_installed_ignores_excluded_and_not_selected_packages(self):
+        self.runtime.status_handler.set_package_install_status(
+            ["requested", "excluded", "not-selected"], ["1", "1", "1"], Constants.PENDING)
+        self.runtime.status_handler.set_package_install_status("excluded", "1", Constants.EXCLUDED)
+        self.runtime.status_handler.set_package_install_status("not-selected", "1", Constants.NOT_SELECTED)
+        self.runtime.status_handler.set_package_install_status("requested", "1", Constants.INSTALLED)
+
+        self.assertTrue(self.runtime.status_handler.are_all_requested_packages_installed())
+
+    def test_all_requested_packages_installed_returns_false_for_empty_request(self):
+        self.assertFalse(self.runtime.status_handler.are_all_requested_packages_installed())
+
+    def test_requested_package_recovery_requires_failed_then_installed_transition(self):
+        self.runtime.status_handler.set_package_install_status("requested", "1", Constants.PENDING)
+        self.runtime.status_handler.set_package_install_status("requested", "1", Constants.FAILED)
+        self.assertFalse(self.runtime.status_handler.has_requested_package_recovered())
+
+        self.runtime.status_handler.set_package_install_status("requested", "1", Constants.INSTALLED)
+        self.assertTrue(self.runtime.status_handler.has_requested_package_recovered())
+
+    def test_installed_package_without_failure_is_not_recovered(self):
+        self.runtime.status_handler.set_package_install_status("requested", "1", Constants.INSTALLED)
+
+        self.assertFalse(self.runtime.status_handler.has_requested_package_recovered())
+
     def test_set_package_install_status_classification(self):
         packages, package_versions = self.runtime.package_manager.get_all_updates()
         self.runtime.status_handler.set_package_install_status(packages, package_versions)
